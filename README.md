@@ -14,6 +14,9 @@ anyone saving each one by hand.
   in the form `tfx.py` turns into `.tfx` files.
 - `examples/juce-export`: a small JUCE console tool using it.
 
+For JUCE plug-ins, `tfx.py convert` takes presets in any of `.tfx`, `.aupreset` and `.vstpreset`
+and writes all three.
+
 Generated files are byte-identical to the ones Pro Tools saves for the same settings, checked
 against settings saved by Pro Tools Developer from two JUCE plug-ins. The reader also round-trips
 every `.tfx` on a Mac with Pro Tools installed: 3,731 files from Avid, AIR and third-party
@@ -85,6 +88,85 @@ The export mirrors JUCE's AAX wrapper (`juce_audio_plugin_client_AAX.cpp`):
 
 If your plug-in overrides the wrapper's parameter IDs or AAX codes, adjust to match.
 
+## Converting between formats (JUCE plug-ins)
+
+A JUCE plug-in's state (`getStateInformation()`) is in each of its preset formats: as is in a
+`.tfx`'s `juce` chunk, under `jucePluginState` in an `.aupreset`, and in a `.vstpreset`'s component
+state with a few bytes JUCE's VST3 wrapper adds. So a preset in one format converts to the others:
+
+```sh
+python3 tfx.py convert ~/"Documents/Pro Tools/Plug-In Settings/My Plug-in" -o presets
+python3 tfx.py convert presets-from-logic/*.aupreset -o presets --plugin ~/Library/Audio/Plug-Ins/VST3/"My Plug-in.vst3"
+```
+
+Give files or folders; folders are searched and their subfolders kept. Each preset is written as
+`presets/AAX/<name>.tfx`, `presets/AU/<name>.aupreset` and `presets/VST3/<name>.vstpreset`, named
+after its file. `--formats aax,au,vst3` picks which. A `.tfx` given as input is copied as is.
+
+On macOS, AU and VST3 presets go in `~/Library/Audio/Presets/<manufacturer>/<plug-in name>/`. For
+where `.tfx` files go, see "Shipping factory presets" above.
+
+### A .tfx from an AU or VST3 preset
+
+A `.tfx` also holds every parameter's normalized value, which AU and VST3 presets don't. JUCE
+restores a setting from its state alone, but Pro Tools' compare light checks the plug-in against
+these values (`CompareActiveChunk` in the AAX SDK, which JUCE doesn't override). So `convert` works
+them out from the plug-in itself. `--plugin` names the plug-in's `.vst3`. `tools/vst3-host`, a small JUCE program, loads each
+preset into it and reports the parameter values and the plug-in's AAX type ID. A JUCE VST3
+parameter's ID is a hash of its JUCE parameter ID, so the parameter IDs are found by hashing the
+strings in the preset's state (an `AudioProcessorValueTreeState` saves `<PARAM id="...">`). The
+result is the `.tfx` Pro Tools would save. If a parameter's ID can't be found that way, `convert`
+says which parameter and stops.
+
+Build the helper once:
+
+```sh
+cd tools/vst3-host
+cmake -B build -DJUCE_DIR=/path/to/JUCE && cmake --build build --config Release
+```
+
+`convert` finds it there. Otherwise pass `--host` or set `TFX_VST3_HOST`.
+
+`--plugin` is worth giving even when it isn't needed. Every preset is then loaded into the plug-in
+first. A plug-in that won't load a preset or is a different plug-in is an error, and a state that
+changes on loading gets a warning.
+
+### What the files say, and the options
+
+The manufacturer and plug-in codes come from each file: the AAX IDs in a `.tfx`, the manufacturer
+and subtype in an `.aupreset`, and the class ID in a `.vstpreset`. With JUCE's defaults all of these
+are `PLUGIN_MANUFACTURER_CODE` and `PLUGIN_CODE`. If your plug-in sets them differently, pass
+`--manufacturer` and `--product`. The other options:
+
+- `--au-type`: the AU type, `aufx` (an effect, the default), `aumu` (an instrument), `aumf` (an
+  effect that takes MIDI) or `aumi` (a MIDI processor). It's taken from an `.aupreset` given as input.
+  JUCE doesn't check it when it loads a preset, but hosts use it to match presets to plug-ins.
+- `--bypass-parameter`: the plug-in has its own bypass parameter (`getBypassParameter()`). JUCE's
+  VST3 wrapper then leaves its own bypass out of the state it saves. It's read from a `.vstpreset`
+  given as input, or from the plug-in with `--plugin`. The preset loads either way; this only makes
+  the file match what a host would save.
+- `--class-id`: the VST3 class ID as 32 hex digits, for a plug-in built with
+  `JUCE_VST3_COMPONENT_CLASS` or `JUCE_VST3_CAN_REPLACE_VST2=1`. Their class IDs aren't derived from
+  the codes.
+
+Presets from plug-ins that aren't built with JUCE are refused. Their state is the vendor's own
+format, and nothing says the formats share it.
+
+### What's written
+
+- `.aupreset`: the property list `AUBase::SaveState` writes (`version` 0, `type`, `subtype`,
+  `manufacturer`, `name`), with the state under `jucePluginState`, where JUCE's AU wrapper keeps it.
+  `data`, the AU SDK's own parameter values, is left empty: JUCE removes it before restoring and
+  sets every parameter from the state.
+- `.vstpreset`: Steinberg's preset file. That's a header (`VST3`, version 1, the class ID, the offset
+  of the chunk list), then the component state and an empty controller state, then the chunk list.
+  The component state is the plug-in state followed by what JUCE's VST3 wrapper appends: an int64 0,
+  a small ValueTree holding the wrapper's bypass, the ValueTree's size as an int64, and
+  `JUCEPrivateData`.
+- `.tfx`: as described below, with the `elck` values from the plug-in.
+
+`inspect` reads `.vstpreset` and `.aupreset` files too.
+
 ## File format
 
 A `.tfx` is a sequence of AAX plug-in chunks (`AAX_SPlugInChunk` in the AAX SDK) back to back, with
@@ -145,6 +227,7 @@ setting.plugin_chunk.data        # the plug-in's own state
 python3 tfx.py inspect Clean.tfx                 # IDs, parameter values, and a JUCE state's XML
 python3 tfx.py build spec.json Clean.tfx         # one file from a JSON description
 python3 tfx.py juce-presets <export-dir> <manufacturer> <product> "<name>" <out-dir>
+python3 tfx.py convert <preset or folder> ... -o <out-dir> [--plugin <.vst3>]   # JUCE plug-ins only
 ```
 
 `build` takes:
@@ -173,6 +256,15 @@ Tested on macOS with Pro Tools Developer and JUCE 9 plug-ins: generated files lo
 as submenus, a setting made for stereo loads on a mono track, and presets in a signed bundle are
 listed and copied as described above. Not tested: Windows, AudioSuite, and plug-ins that aren't
 built on `AAX_CEffectParameters`. Reports welcome.
+
+Conversion was tested on macOS with three JUCE 9 plug-ins, one of them with its own bypass
+parameter, using every setting Pro Tools had saved for them. Each converted `.aupreset` and
+`.vstpreset` was loaded into the plug-in's AU and VST3 builds through JUCE's plug-in hosting. The
+plug-in then saved exactly the state from the `.tfx`. Each `.vstpreset` was also byte-identical to
+the one the VST3 SDK's `PresetFile` saved from the loaded plug-in. Converting those AU and VST3
+presets back with `--plugin` gave `.tfx` files byte-identical to the ones Pro Tools saved. Not yet
+tried in a DAW's own preset browser (Logic, Cubase, Live), on Windows, or for plug-ins built with
+`JUCE_VST3_CAN_REPLACE_VST2=1` or `JUCE_FORCE_USE_LEGACY_PARAM_IDS`.
 
 Not affiliated with or endorsed by Avid. Pro Tools and AAX are trademarks of Avid Technology, Inc.
 
