@@ -25,8 +25,10 @@ Standard library only, Python 3.9+. Use it as a module or from the command line:
     python3 tfx.py inspect <file.tfx> ...
     python3 tfx.py build <spec.json> <out.tfx>
     python3 tfx.py juce-presets <export-dir> <manufacturer> <product> <plug-in name> <out-dir>
+    python3 tfx.py convert <preset or folder> ... -o <out-dir> [--plugin <plug-in.vst3>]
 
-See README.md for where Pro Tools looks for these files.
+`convert` turns a JUCE plug-in's presets in any of .tfx, .aupreset and .vstpreset into all three.
+See README.md for where Pro Tools looks for .tfx files.
 """
 
 from __future__ import annotations
@@ -288,10 +290,424 @@ def write_juce_presets(export_dir: Union[str, Path], manufacturer: str, product:
 
 
 # ------------------------------------------------------------------------------------------------
+# VST3 presets (.vstpreset)
+# ------------------------------------------------------------------------------------------------
+
+VST3_PRESET_VERSION = 1
+VST3_COMPONENT_STATE = "Comp"
+VST3_CONTROLLER_STATE = "Cont"
+JUCE_PRIVATE_DATA = b"JUCEPrivateData"
+
+
+def juce_vst3_class_id(manufacturer: Union[str, bytes, int], product: Union[str, bytes, int]) -> str:
+    """The VST3 component class ID JUCE gives a plug-in (VST3Interface::jucePluginId), as the
+    32 hex digits a .vstpreset stores. Not for plug-ins built with JUCE_VST3_CAN_REPLACE_VST2=1 or
+    JUCE_VST3_COMPONENT_CLASS, which have a different ID."""
+    return ("ABCDEF019182FAEB" + fourcc(manufacturer).hex() + fourcc(product).hex()).upper()
+
+
+def juce_vst3_state(state: bytes, plugin_has_bypass_parameter: bool = False) -> bytes:
+    """getStateInformation() as JUCE's VST3 wrapper saves it (getStateInformation() in
+    juce_audio_plugin_client_VST3.cpp): the state, then JUCE's private data and its size between
+    two little-endian int64s, then "JUCEPrivateData". The private data is a ValueTree holding the
+    wrapper's own bypass, off, unless the plug-in has its own bypass parameter."""
+    private = b""
+    if not plugin_has_bypass_parameter:
+        # ValueTree::writeToStream: type, 1 property ("Bypass" = var(false)), no children.
+        private = JUCE_PRIVATE_DATA + b"\0" + b"\x01\x01" + b"Bypass\0" + b"\x01\x01\x03" + b"\x00"
+    return bytes(state) + struct.pack("<q", 0) + private + struct.pack("<q", len(private)) + JUCE_PRIVATE_DATA
+
+
+def juce_state_from_vst3_state(component_state: bytes) -> bytes:
+    """getStateInformation() back out of what JUCE's VST3 wrapper saves; the reverse of
+    juce_vst3_state. A state without the private data is returned as is, as JUCE reads it."""
+    tail = len(JUCE_PRIVATE_DATA) + 8
+    if len(component_state) < tail + 8 or not component_state.endswith(JUCE_PRIVATE_DATA):
+        return component_state
+    size = struct.unpack("<q", component_state[-tail:-len(JUCE_PRIVATE_DATA)])[0]
+    end = len(component_state) - tail - size - 8
+    if size < 0 or end < 0:
+        raise TfxError("JUCE private data claims more bytes than the state has")
+    return component_state[:end]
+
+
+@dataclass
+class VstPreset:
+    """A VST3 preset file: a 48-byte header ('VST3', version, class ID, offset of the chunk list),
+    the chunks' data, then the chunk list. Little-endian. Laid out as the VST3 SDK's PresetFile
+    writes it (public.sdk/source/vst/vstpresetfile.cpp)."""
+    class_id: str
+    chunks: List[tuple]   # [(chunk ID, data), ...]: 'Comp' component state, 'Cont' controller state, 'Info' XML
+
+    def chunk(self, chunk_id: str) -> Optional[bytes]:
+        return next((data for cid, data in self.chunks if cid == chunk_id), None)
+
+    def to_bytes(self) -> bytes:
+        class_id = self.class_id.encode("ascii")
+        if len(class_id) != 32:
+            raise TfxError(f"class ID {self.class_id!r} isn't 32 hex digits")
+        body, entries, offset = b"", b"", 48
+        for chunk_id, data in self.chunks:
+            entries += fourcc(chunk_id) + struct.pack("<qq", offset, len(data))
+            body += data
+            offset += len(data)
+        chunk_list = b"List" + struct.pack("<i", len(self.chunks)) + entries
+        return b"VST3" + struct.pack("<i", VST3_PRESET_VERSION) + class_id + struct.pack("<q", offset) + body + chunk_list
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "VstPreset":
+        if len(data) < 48 or data[:4] != b"VST3":
+            raise TfxError("not a .vstpreset (no 'VST3' header)")
+        list_offset = struct.unpack("<q", data[40:48])[0]
+        if data[list_offset:list_offset + 4] != b"List":
+            raise TfxError(f"no chunk list at offset {list_offset}")
+        count = struct.unpack("<i", data[list_offset + 4:list_offset + 8])[0]
+        chunks = []
+        for i in range(count):
+            entry = list_offset + 8 + 20 * i
+            offset, size = struct.unpack("<qq", data[entry + 4:entry + 20])
+            if offset + size > len(data):
+                raise TfxError(f"chunk {i} runs past the end of the file")
+            chunks.append((fourcc_text(data[entry:entry + 4]), data[offset:offset + size]))
+        return cls(data[8:40].decode("ascii"), chunks)
+
+
+def juce_vstpreset(state: bytes, manufacturer: Union[str, bytes, int], product: Union[str, bytes, int],
+                   plugin_has_bypass_parameter: bool = False, class_id: Optional[str] = None) -> bytes:
+    """A .vstpreset for a JUCE plug-in from its getStateInformation(), as the VST3 SDK saves one
+    from it: the component state, then an empty controller state (JUCE's edit controller saves
+    nothing). manufacturer and product are PLUGIN_MANUFACTURER_CODE and PLUGIN_CODE; class_id
+    overrides the ID they give."""
+    return VstPreset(class_id or juce_vst3_class_id(manufacturer, product), [
+        (VST3_COMPONENT_STATE, juce_vst3_state(state, plugin_has_bypass_parameter)),
+        (VST3_CONTROLLER_STATE, b""),
+    ]).to_bytes()
+
+
+# ------------------------------------------------------------------------------------------------
+# Audio Unit presets (.aupreset)
+# ------------------------------------------------------------------------------------------------
+
+JUCE_AU_STATE_KEY = "jucePluginState"
+
+
+def _sint32(code: Union[str, bytes, int]) -> int:
+    return struct.unpack(">i", fourcc(code))[0]
+
+
+def juce_aupreset(name: str, state: bytes, manufacturer: Union[str, bytes, int],
+                  subtype: Union[str, bytes, int], au_type: Union[str, bytes, int] = "aufx") -> bytes:
+    """An .aupreset for a JUCE plug-in: the dictionary AUBase::SaveState writes, with
+    getStateInformation() under "jucePluginState" as JUCE's AU wrapper adds it. "data" (AUBase's
+    parameter values) is left empty: JUCE's RestoreState removes it before reading, and sets
+    everything from the state. subtype is PLUGIN_CODE; au_type is 'aufx' for an effect, 'aumu' for
+    an instrument, 'aumf' for an effect that takes MIDI and 'aumi' for a MIDI processor."""
+    import plistlib
+    return plistlib.dumps({
+        "data": b"",
+        JUCE_AU_STATE_KEY: bytes(state),
+        "manufacturer": _sint32(manufacturer),
+        "name": name,
+        "subtype": _sint32(subtype),
+        "type": _sint32(au_type),
+        "version": 0,
+    }, fmt=plistlib.FMT_XML)
+
+
+# ------------------------------------------------------------------------------------------------
+# Converting a JUCE plug-in's presets between the three formats
+# ------------------------------------------------------------------------------------------------
+
+PRESET_SUFFIXES = (".tfx", ".aupreset", ".vstpreset")
+FORMATS = {"aax": ("tfx", "AAX"), "au": ("aupreset", "AU"), "vst3": ("vstpreset", "VST3")}
+JUCE_VST3_CLASS_PREFIX = "ABCDEF019182FAEB"
+# Parameters JUCE's VST3 wrapper adds of its own: its bypass ('byps', when the plug-in has no bypass
+# parameter) and its program parameter ('prst', when the plug-in has more than one program).
+VST3_WRAPPER_PARAMETER_IDS = {0x62797073, 0x70727374}
+VST3_HOST_ENV = "TFX_VST3_HOST"
+
+
+@dataclass
+class JucePreset:
+    """A JUCE plug-in's preset read from a .tfx, .aupreset or .vstpreset: its state
+    (getStateInformation()) and whatever the file says about the plug-in."""
+    source: Path
+    relative: Path                       # where it's written in each format's folder, no suffix
+    state: bytes
+    manufacturer: Optional[str] = None   # PLUGIN_MANUFACTURER_CODE, as far as the file tells
+    product: Optional[str] = None        # PLUGIN_CODE
+    au_type: Optional[str] = None
+    class_id: Optional[str] = None
+    bypass_parameter: Optional[bool] = None
+    tfx: Optional[bytes] = None          # the file itself, if it's a .tfx
+
+
+def juce_vst3_state_has_bypass_parameter(component_state: bytes) -> Optional[bool]:
+    """Whether a state saved by JUCE's VST3 wrapper comes from a plug-in with its own bypass
+    parameter (the wrapper then writes no private data); None if it has no private data section."""
+    tail = len(JUCE_PRIVATE_DATA) + 8
+    if len(component_state) < tail + 8 or not component_state.endswith(JUCE_PRIVATE_DATA):
+        return None
+    return struct.unpack("<q", component_state[-tail:-len(JUCE_PRIVATE_DATA)])[0] == 0
+
+
+def read_juce_preset(path: Union[str, Path], relative: Optional[Path] = None) -> JucePreset:
+    """Reads a JUCE plug-in's preset from a .tfx, .aupreset or .vstpreset."""
+    path = Path(path)
+    relative = relative if relative is not None else Path(path.stem)
+    suffix = path.suffix.lower()
+    data = path.read_bytes()
+    if suffix == ".tfx":
+        chunk = TfxFile.from_bytes(data).plugin_chunk
+        if chunk is None or chunk.chunk_id != JUCE_CHUNK_ID:
+            found = f"a '{chunk.chunk_id}' chunk" if chunk is not None else "no plug-in chunk"
+            raise TfxError(f"{path} has {found}, not a JUCE plug-in's 'juce' chunk")
+        return JucePreset(path, relative, chunk.data, chunk.manufacturer, chunk.product, tfx=data)
+    if suffix == ".aupreset":
+        import plistlib
+        preset = plistlib.loads(data)
+        if not isinstance(preset, dict) or not isinstance(preset.get(JUCE_AU_STATE_KEY), bytes):
+            raise TfxError(f"{path} has no '{JUCE_AU_STATE_KEY}', so it isn't a JUCE plug-in's preset")
+        code = lambda key: fourcc_text(struct.pack(">i", preset[key])) if isinstance(preset.get(key), int) else None
+        return JucePreset(path, relative, preset[JUCE_AU_STATE_KEY], code("manufacturer"), code("subtype"),
+                          au_type=code("type"))
+    if suffix == ".vstpreset":
+        preset = VstPreset.from_bytes(data)
+        component = preset.chunk(VST3_COMPONENT_STATE)
+        if component is None:
+            raise TfxError(f"{path} has no component state")
+        manufacturer = product = None
+        if preset.class_id.upper().startswith(JUCE_VST3_CLASS_PREFIX):
+            codes = bytes.fromhex(preset.class_id[16:])
+            manufacturer, product = fourcc_text(codes[:4]), fourcc_text(codes[4:])
+        return JucePreset(path, relative, juce_state_from_vst3_state(component), manufacturer, product,
+                          class_id=preset.class_id,
+                          bypass_parameter=juce_vst3_state_has_bypass_parameter(component))
+    raise TfxError(f"{path} isn't a .tfx, .aupreset or .vstpreset")
+
+
+def find_juce_presets(inputs: Sequence[Union[str, Path]]) -> List[JucePreset]:
+    """Presets from files, or folders searched for them (their subfolders are kept)."""
+    presets, seen = [], {}
+    for item in map(Path, inputs):
+        if item.is_dir():
+            found = [(path, path.relative_to(item).with_suffix(""))
+                     for path in sorted(item.rglob("*")) if path.suffix.lower() in PRESET_SUFFIXES]
+        else:
+            found = [(item, Path(item.stem))]
+        for path, relative in found:
+            key = str(relative).lower()   # APFS is case-insensitive by default
+            if key in seen:
+                raise TfxError(f"{seen[key]} and {path} would be written to the same file")
+            seen[key] = path
+            presets.append(read_juce_preset(path, relative))
+    if not presets:
+        raise TfxError("no .tfx, .aupreset or .vstpreset files found")
+    return presets
+
+
+def juce_parameter_vst3_id(parameter_id: str) -> int:
+    """The VST3 parameter ID JUCE's VST3 wrapper gives a parameter ID: String::hashCode() with the
+    top bit cleared (VST3ClientExtensions::convertJuceParameterId, Studio One compatible)."""
+    result = 0
+    for ch in parameter_id:
+        result = (31 * result + ord(ch)) & 0xFFFFFFFF
+    return result & 0x7FFFFFFF
+
+
+def _strings_in_state(state: bytes) -> set:
+    """Every element name and attribute value in a JUCE state's XML: the plug-in's parameter IDs
+    are among them (an AudioProcessorValueTreeState saves <PARAM id="..."/>)."""
+    import xml.etree.ElementTree as ElementTree
+    xml = _juce_xml(state)
+    if xml is None:
+        return set()
+    try:
+        root = ElementTree.fromstring(xml)
+    except ElementTree.ParseError:
+        return set()
+    return {text for element in root.iter() for text in (element.tag, *element.attrib.values())}
+
+
+def aax_controls_from_vst3(parameters: Sequence[dict], state: bytes, source: object = "preset") -> List[Control]:
+    """The .tfx controls for a JUCE plug-in from its VST3 build's parameters, as TfxVst3Host
+    reports them (in order, with normalized values). Each VST3 parameter ID is matched to the JUCE
+    parameter ID it was hashed from, which has to appear in the state. Left out as the AAX wrapper
+    leaves them out: the bypass parameter, the VST3 wrapper's own parameters and meters."""
+    ids = {juce_parameter_vst3_id(text): text for text in _strings_in_state(state)}
+    controls = []
+    for parameter in parameters:
+        vst3_id = parameter["vst3ID"]
+        if parameter.get("bypass"):
+            continue
+        if vst3_id in ids:
+            controls.append(Control("d", ids[vst3_id], normalized_float(float(parameter["value"]))))
+        elif vst3_id not in VST3_WRAPPER_PARAMETER_IDS and parameter.get("automatable", True):
+            raise TfxError(f"{source}: the parameter '{parameter.get('name')}' (VST3 ID {vst3_id}) has no "
+                           f"ID in the plug-in's state, so its AAX ID is unknown")
+    return controls
+
+
+def find_vst3_host(host: Optional[Union[str, Path]] = None) -> Path:
+    """TfxVst3Host: the given path, $TFX_VST3_HOST, or the build in tools/vst3-host/build."""
+    import os
+    if host or os.environ.get(VST3_HOST_ENV):
+        return Path(host or os.environ[VST3_HOST_ENV])
+    build = Path(__file__).resolve().parent / "tools" / "vst3-host" / "build"
+    for candidate in sorted(build.glob("TfxVst3Host_artefacts/**/TfxVst3Host")):
+        if candidate.is_file():
+            return candidate
+    raise TfxError("writing a .tfx from another format needs tools/vst3-host built (see README), "
+                   f"or its path in --host or ${VST3_HOST_ENV}")
+
+
+def run_vst3_host(host: Union[str, Path], plugin: Union[str, Path], presets: Sequence[Path]) -> dict:
+    import subprocess
+    result = subprocess.run([str(host), str(plugin), *map(str, presets)], capture_output=True, text=True)
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise TfxError(f"{Path(host).name} failed: {result.stderr.strip() or result.stdout.strip()}")
+
+
+def convert_juce_presets(inputs: Sequence[Union[str, Path]], out_dir: Union[str, Path],
+                         formats: Sequence[str] = ("aax", "au", "vst3"),
+                         plugin: Optional[Union[str, Path]] = None, host: Optional[Union[str, Path]] = None,
+                         manufacturer: Optional[str] = None, product: Optional[str] = None,
+                         au_type: Optional[str] = None, bypass_parameter: Optional[bool] = None,
+                         class_id: Optional[str] = None) -> tuple:
+    """Writes each preset (files, or folders searched for them) in every format asked for:
+    <out_dir>/AAX/<name>.tfx, <out_dir>/AU/<name>.aupreset and <out_dir>/VST3/<name>.vstpreset,
+    keeping subfolders. Returns (paths written, warnings).
+
+    A .tfx is copied as is. Writing one from another format needs the AAX parameter values, which
+    only the plug-in knows: plugin is its .vst3, which TfxVst3Host (host) loads each preset into.
+    Given a plugin, every preset is also checked by loading it, and whether the plug-in has its
+    own bypass parameter is read from it. The codes, AU type, class ID and bypass parameter
+    default to what each file says; the arguments override them."""
+    unknown = [f for f in formats if f not in FORMATS]
+    if unknown or not formats:
+        raise TfxError(f"formats are {', '.join(FORMATS)}; got {', '.join(unknown) or 'none'}")
+    presets = find_juce_presets(inputs)
+    for preset in presets:
+        preset.manufacturer = manufacturer or preset.manufacturer
+        preset.product = product or preset.product
+        if not (preset.manufacturer and preset.product):
+            raise TfxError(f"{preset.source} doesn't say which plug-in it's for: pass --manufacturer "
+                           f"and --product (PLUGIN_MANUFACTURER_CODE and PLUGIN_CODE)")
+        preset.class_id = class_id or preset.class_id or juce_vst3_class_id(preset.manufacturer, preset.product)
+
+    warnings, loaded = [], {}
+    if "aax" in formats and plugin is None and any(p.tfx is None for p in presets):
+        raise TfxError("writing a .tfx from an .aupreset or .vstpreset needs --plugin, the plug-in's .vst3, "
+                       "for its AAX parameter values")
+    if plugin is not None:
+        loaded = _load_into_vst3(presets, plugin, find_vst3_host(host), warnings)
+
+    written = []
+    for preset in presets:
+        bypass = next(b for b in (bypass_parameter, preset.bypass_parameter,
+                                  loaded.get(id(preset), {}).get("bypass"), False) if b is not None)
+        for fmt in formats:
+            suffix, folder = FORMATS[fmt]
+            if fmt == "aax":
+                if preset.tfx is not None:
+                    data = preset.tfx
+                else:
+                    result = loaded[id(preset)]
+                    data = build(preset.manufacturer, preset.product, result["aaxPluginID"],
+                                 result["controls"], preset.state)
+            elif fmt == "au":
+                data = juce_aupreset(preset.relative.name, preset.state, preset.manufacturer, preset.product,
+                                     au_type or preset.au_type or "aufx")
+            else:
+                data = VstPreset(preset.class_id, [
+                    (VST3_COMPONENT_STATE, juce_vst3_state(preset.state, bypass)),
+                    (VST3_CONTROLLER_STATE, b""),
+                ]).to_bytes()
+            path = Path(out_dir) / folder / preset.relative.parent / f"{preset.relative.name}.{suffix}"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            written.append(path)
+    return written, warnings
+
+
+def _load_into_vst3(presets: Sequence[JucePreset], plugin: Union[str, Path], host: Path,
+                    warnings: list) -> dict:
+    """Loads every preset into the plug-in's VST3 build: {id(preset): {"aaxPluginID", "controls",
+    "bypass"}}. A preset the plug-in doesn't load, or a plug-in that isn't the presets', is an error."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        files = []
+        for i, preset in enumerate(presets):
+            files.append(Path(tmp) / f"{i}.vstpreset")
+            files[-1].write_bytes(VstPreset(preset.class_id, [
+                (VST3_COMPONENT_STATE, juce_vst3_state(preset.state, bool(preset.bypass_parameter))),
+                (VST3_CONTROLLER_STATE, b""),
+            ]).to_bytes())
+        report = run_vst3_host(host, plugin, files)
+
+    results = {}
+    for preset, entry in zip(presets, report.get("presets", [])):
+        if not entry.get("loaded"):
+            raise TfxError(f"{Path(plugin).name} didn't load {preset.source} (is it the right plug-in?)")
+        saved = VstPreset.from_bytes(base64.b64decode(entry["savedPreset"]))
+        if saved.class_id.upper() != preset.class_id.upper():
+            raise TfxError(f"{Path(plugin).name} is VST3 class {saved.class_id}, but {preset.source} is "
+                           f"for {preset.class_id}")
+        component = saved.chunk(VST3_COMPONENT_STATE) or b""
+        if juce_state_from_vst3_state(component) != preset.state:
+            warnings.append(f"{preset.source}: the plug-in's state after loading it differs from the "
+                            f"preset's (the preset is written as given)")
+        results[id(preset)] = {
+            "aaxPluginID": report["aaxPluginID"],
+            "controls": aax_controls_from_vst3(entry["parameters"], preset.state, preset.source),
+            "bypass": juce_vst3_state_has_bypass_parameter(component),
+        }
+    if len(results) != len(presets):
+        raise TfxError(f"{host.name} reported {len(results)} of {len(presets)} presets")
+    return results
+
+
+# ------------------------------------------------------------------------------------------------
 # Command line
 # ------------------------------------------------------------------------------------------------
 
+def _juce_xml(state: bytes) -> Optional[str]:
+    """The XML in a JUCE state written by copyXmlToBinary(): 'VC2!', int32 little-endian length, XML."""
+    if state[:4] != b"VC2!":
+        return None
+    length = struct.unpack("<i", state[4:8])[0]
+    return state[8:8 + length].split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
 def _describe(path: Path) -> str:
+    if path.suffix.lower() == ".vstpreset":
+        preset = VstPreset.from_bytes(path.read_bytes())
+        lines = [str(path), f"  class ID {preset.class_id}"]
+        for chunk_id, data in preset.chunks:
+            lines.append(f"  chunk '{chunk_id}', {len(data)} bytes")
+            xml = _juce_xml(juce_state_from_vst3_state(data)) if chunk_id == VST3_COMPONENT_STATE else None
+            if xml:
+                lines.append("    " + xml)
+        return "\n".join(lines)
+    if path.suffix.lower() == ".aupreset":
+        import plistlib
+        with path.open("rb") as f:
+            preset = plistlib.load(f)
+        lines = [str(path)]
+        for key, value in sorted(preset.items()):
+            if isinstance(value, int) and key in ("type", "subtype", "manufacturer"):
+                value = fourcc_text(struct.pack(">i", value))
+            if isinstance(value, bytes):
+                lines.append(f"  {key}: {len(value)} bytes")
+                xml = _juce_xml(value) if key == JUCE_AU_STATE_KEY else None
+                if xml:
+                    lines.append("    " + xml)
+            else:
+                lines.append(f"  {key}: {value!r}")
+        return "\n".join(lines)
+
     tfx = TfxFile.read(path)
     lines = [str(path)]
     for chunk in tfx.chunks:
@@ -301,10 +717,8 @@ def _describe(path: Path) -> str:
         if chunk.chunk_id == CONTROLS_CHUNK_ID:
             for control in decode_controls(chunk.data):
                 lines.append(f"    {control.type}_{control.name} = {control.value!r}")
-        elif chunk.data[:4] == b"VC2!":
-            # JUCE's copyXmlToBinary(): 'VC2!', int32 little-endian length, XML.
-            length = struct.unpack("<i", chunk.data[4:8])[0]
-            lines.append("    " + chunk.data[8:8 + length].split(b"\0", 1)[0].decode("utf-8", "replace"))
+        elif _juce_xml(chunk.data):
+            lines.append("    " + _juce_xml(chunk.data))
     return "\n".join(lines)
 
 
@@ -322,7 +736,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="tfx.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("inspect", help="print what's in .tfx files")
+    p = sub.add_parser("inspect", help="print what's in .tfx, .vstpreset and .aupreset files")
     p.add_argument("files", nargs="+", type=Path)
 
     p = sub.add_parser("build", help="write a .tfx from a JSON description (see README)")
@@ -335,6 +749,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("product", help="AAX product code (JUCE: PLUGIN_CODE)")
     p.add_argument("plugin_name", help="the plug-in's name, which Pro Tools uses as the folder name")
     p.add_argument("out_dir", type=Path)
+
+    p = sub.add_parser("convert", help="convert a JUCE plug-in's presets to .tfx, .aupreset and .vstpreset")
+    p.add_argument("inputs", nargs="+", type=Path, help=".tfx, .aupreset or .vstpreset files, or folders of them")
+    p.add_argument("-o", "--out-dir", type=Path, required=True)
+    p.add_argument("--formats", default="aax,au,vst3", help="which to write (default: aax,au,vst3)")
+    p.add_argument("--plugin", type=Path, help="the plug-in's .vst3: needed for a .tfx from another "
+                                               "format, and checks every preset by loading it")
+    p.add_argument("--host", type=Path, help=f"TfxVst3Host (default: ${VST3_HOST_ENV} or the build in tools/vst3-host)")
+    p.add_argument("--manufacturer", help="PLUGIN_MANUFACTURER_CODE (default: from each file)")
+    p.add_argument("--product", help="PLUGIN_CODE (default: from each file)")
+    p.add_argument("--au-type", help="aufx effect, aumu instrument, aumf effect with MIDI input, aumi "
+                                     "MIDI processor (default: from an .aupreset, else aufx)")
+    p.add_argument("--bypass-parameter", action="store_const", const=True,
+                   help="the plug-in has its own bypass parameter (default: from a .vstpreset or --plugin)")
+    p.add_argument("--class-id", help="the VST3 class ID, 32 hex digits, if not JUCE's default")
 
     args = parser.parse_args(argv)
     try:
@@ -350,11 +779,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                        _controls_from_spec(spec.get("controls", [])), chunk,
                                        spec.get("pluginChunkId", JUCE_CHUNK_ID),
                                        spec.get("pluginChunkVersion", 0)))
+        elif args.command == "convert":
+            written, warnings = convert_juce_presets(
+                args.inputs, args.out_dir, [f.strip().lower() for f in args.formats.split(",") if f.strip()],
+                plugin=args.plugin, host=args.host, manufacturer=args.manufacturer, product=args.product,
+                au_type=args.au_type, bypass_parameter=args.bypass_parameter, class_id=args.class_id)
+            for warning in warnings:
+                print(f"warning: {warning}", file=sys.stderr)
+            print(f"wrote {len(written)} file(s) to {args.out_dir}")
         else:
             written = write_juce_presets(args.export_dir, args.manufacturer, args.product,
                                          args.plugin_name, args.out_dir)
             print(f"wrote {len(written)} preset(s) to {args.out_dir / file_name(args.plugin_name)}")
-    except (TfxError, OSError, KeyError, json.JSONDecodeError) as error:
+    except (ValueError, OSError, KeyError) as error:   # TfxError, bad JSON or plist
         print(f"error: {error}", file=sys.stderr)
         return 1
     return 0
