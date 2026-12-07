@@ -11,8 +11,11 @@
 //
 // Output, in <dir>:
 //   <n>.state        getStateInformation() after preset n was applied to a fresh processor
-//   manifest.json    {"aaxPluginID": "jccc",
+//   manifest.json    {"aaxPluginID": "jccc", "bypassParameter": false,
 //                     "presets": [{"name", "category", "file", "aaxParameters": [[id, "value"], ...]}]}
+//
+// bypassParameter says whether the plug-in has its own bypass parameter (getBypassParameter()),
+// which changes what JUCE's VST3 wrapper adds to a .vstpreset's state.
 //
 // Needs juce_audio_processors. Call it with a MessageManager running if your processor needs one
 // (juce::ScopedJuceInitialiser_GUI). MIT licensed, see LICENSE.
@@ -99,6 +102,8 @@ inline juce::Result exportPresets(const juce::File& dir, const ProcessorFactory&
 
         juce::MemoryBlock state;
         processor->getStateInformation(state);
+        if (state.isEmpty())
+            return juce::Result::fail("Preset '" + preset.name + "' saved an empty state");
         const auto fileName = juce::String(static_cast<int>(i)) + ".state";
         if (! dir.getChildFile(fileName).replaceWithData(state.getData(), state.getSize()))
             return juce::Result::fail("Couldn't write " + fileName);
@@ -117,6 +122,7 @@ inline juce::Result exportPresets(const juce::File& dir, const ProcessorFactory&
 
     auto* manifest = new juce::DynamicObject();
     manifest->setProperty("aaxPluginID", aaxPluginTypeID(*processor));
+    manifest->setProperty("bypassParameter", processor->getBypassParameter() != nullptr);
     manifest->setProperty("presets", entries);
     if (! dir.getChildFile("manifest.json").replaceWithText(juce::JSON::toString(juce::var(manifest))))
         return juce::Result::fail("Couldn't write manifest.json");

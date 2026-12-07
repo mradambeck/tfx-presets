@@ -91,12 +91,36 @@ class FileTests(unittest.TestCase):
 
 
 class JucePresetsTests(unittest.TestCase):
-    def export(self, folder, presets):
+    def export(self, folder, presets, **manifest):
         for i, _ in enumerate(presets):
             (folder / f"{i}.state").write_bytes(FileTests.STATE)
-        (folder / "manifest.json").write_text(json.dumps({"aaxPluginID": "jccc", "presets": [
+        (folder / "manifest.json").write_text(json.dumps({"aaxPluginID": "jccc", **manifest, "presets": [
             {"name": name, "category": category, "file": f"{i}.state", "aaxParameters": [["gain", "0.5"]]}
             for i, (name, category) in enumerate(presets)]}))
+
+    def test_reads_an_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            self.export(tmp, [("Unity", ""), ("Lift", "Guitar")], bypassParameter=True)
+            export = tfx.read_juce_export(tmp)
+            self.assertEqual((export.aax_plugin_id, export.bypass_parameter), ("jccc", True))
+            self.assertEqual([(p.name, p.category, str(p.relative)) for p in export.presets],
+                             [("Unity", "", "Unity"), ("Lift", "Guitar", "Guitar/Lift")])
+            self.assertEqual(export.presets[1].state, FileTests.STATE)
+            self.assertEqual(export.presets[1].aax_parameters, [["gain", "0.5"]])
+
+    def test_an_export_from_before_the_bypass_parameter_was_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            self.export(tmp, [("Unity", "")])
+            self.assertIsNone(tfx.read_juce_export(tmp).bypass_parameter)
+
+    def test_tfx_files_need_the_aax_plugin_type(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            self.export(tmp, [("Unity", "")], aaxPluginID=None)
+            with self.assertRaises(tfx.TfxError):
+                tfx.write_juce_presets(tmp, "Exmp", "Tfxe", "TFX Example", tmp / "out")
 
     def test_categories_become_folders_and_names_become_file_names(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -153,6 +177,17 @@ class Vst3Tests(unittest.TestCase):
         self.assertEqual(parsed.class_id, class_id.decode())
         self.assertEqual(parsed.chunk("Comp"), comp)
         self.assertEqual(parsed.to_bytes(), data)
+
+    def test_meta_info_comes_last_and_names_the_plugin(self):
+        info = tfx.vst3_meta_info('Caverns "Delay" & Co', "Fx|Delay")
+        self.assertEqual(info.decode(), '<?xml version="1.0" encoding="utf-8"?>\n<MetaInfo>\n'
+                         '\t<Attr id="MediaType" value="VstPreset" type="string" flags="writeProtected"/>\n'
+                         '\t<Attr id="PlugInName" value="Caverns &quot;Delay&quot; &amp; Co" type="string" flags="writeProtected"/>\n'
+                         '\t<Attr id="PlugInCategory" value="Fx|Delay" type="string" flags="writeProtected"/>\n'
+                         '</MetaInfo>\n')
+        parsed = tfx.VstPreset.from_bytes(tfx.juce_vstpreset(self.STATE, "Exmp", "Tfxe", meta_info=info))
+        self.assertEqual([cid for cid, _ in parsed.chunks], ["Comp", "Cont", "Info"])
+        self.assertEqual(parsed.chunk("Info"), info)
 
     def test_rejects_other_files(self):
         with self.assertRaises(tfx.TfxError):
