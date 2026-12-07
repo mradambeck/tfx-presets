@@ -65,7 +65,8 @@ to `PRODUCT_NAME`).
    ```
 
    Each preset is applied to a fresh processor. The export holds its `getStateInformation()`, its
-   AAX parameter values and the plug-in's AAX type ID.
+   AAX parameter values, the plug-in's AAX type ID, and whether the plug-in has its own bypass
+   parameter (which the `.vstpreset` writer needs).
 
 2. Turn the export into `.tfx` files:
 
@@ -221,6 +222,21 @@ setting.plugin_chunk.data        # the plug-in's own state
 
 `TfxFile.from_bytes(data).to_bytes() == data` for any well-formed file.
 
+To ship one export in all three formats, read it once and write each preset with the format's
+writer:
+
+```python
+export = tfx.read_juce_export("export")      # what TfxPresetExport.h wrote
+for preset in export.presets:                # preset.relative is [<category>/]<name>, as file names
+    au = tfx.juce_aupreset(preset.name, preset.state, "Exmp", "Tfxe")
+    vst3 = tfx.juce_vstpreset(preset.state, "Exmp", "Tfxe",
+                              plugin_has_bypass_parameter=bool(export.bypass_parameter),
+                              meta_info=tfx.vst3_meta_info("TFX Example", "Fx"))
+```
+
+`vst3_meta_info` is the `Info` chunk hosts add to the presets they save, which their preset
+browsers show. It's optional: a preset loads without it.
+
 ## Command line
 
 ```sh
@@ -249,6 +265,8 @@ written as is. `pluginChunkBase64` can stand in for `pluginChunkFile`, and `plug
 ```sh
 python3 -m unittest discover -s tests
 ```
+
+GitHub Actions runs them on every push and pull request, on the oldest and newest Python supported.
 
 ## Status
 

@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Sequence, Union
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 HEADER_SIZE = 56
 CONTROLS_CHUNK_ID = "elck"
@@ -265,24 +265,55 @@ def file_name(name: str) -> str:
     return cleaned
 
 
+@dataclass
+class ExportedPreset:
+    """One preset of an export made by juce/TfxPresetExport.h."""
+    name: str
+    category: str
+    relative: Path               # [<category>/]<name>, as file names, without a suffix
+    state: bytes                 # getStateInformation()
+    aax_parameters: list         # [[parameter ID, normalized value], ...]
+
+
+@dataclass
+class JuceExport:
+    """An export made by juce/TfxPresetExport.h: manifest.json plus one state file per preset."""
+    aax_plugin_id: Optional[str]
+    bypass_parameter: Optional[bool]   # None in exports from before the manifest recorded it
+    presets: List[ExportedPreset]
+
+
+def read_juce_export(export_dir: Union[str, Path]) -> JuceExport:
+    """Reads an export, refusing two presets that would land on the same file name (APFS, macOS's
+    default file system, ignores case)."""
+    export_dir = Path(export_dir)
+    manifest = json.loads((export_dir / "manifest.json").read_text())
+    presets, seen = [], set()
+    for preset in manifest["presets"]:
+        category = preset.get("category") or ""
+        relative = (Path(file_name(category)) if category else Path()) / file_name(preset["name"])
+        if str(relative).lower() in seen:
+            raise TfxError(f"two presets would be written to {relative}")
+        seen.add(str(relative).lower())
+        presets.append(ExportedPreset(preset["name"], category, relative,
+                                      (export_dir / preset["file"]).read_bytes(),
+                                      preset.get("aaxParameters", [])))
+    return JuceExport(manifest.get("aaxPluginID"), manifest.get("bypassParameter"), presets)
+
+
 def write_juce_presets(export_dir: Union[str, Path], manufacturer: str, product: str,
                        plugin_name: str, out_dir: Union[str, Path]) -> List[Path]:
     """Writes <out_dir>/<plugin_name>/[<category>/]<preset>.tfx for every preset in an export
     made by juce/TfxPresetExport.h (manifest.json + one state file per preset)."""
-    export_dir, out_dir = Path(export_dir), Path(out_dir)
-    manifest = json.loads((export_dir / "manifest.json").read_text())
-    root = out_dir / file_name(plugin_name)
-    written, seen = [], set()
-    for preset in manifest["presets"]:
-        category = preset.get("category") or ""
-        path = root / (file_name(category) if category else "") / f"{file_name(preset['name'])}.tfx"
-        key = str(path).lower()   # APFS is case-insensitive by default
-        if key in seen:
-            raise TfxError(f"two presets would be written to {path}")
-        seen.add(key)
-        data = build(manufacturer, product, manifest["aaxPluginID"],
-                     juce_controls(preset["aaxParameters"]),
-                     (export_dir / preset["file"]).read_bytes())
+    export = read_juce_export(export_dir)
+    if export.presets and not export.aax_plugin_id:
+        raise TfxError("the export has no AAX plug-in type ID (aaxPluginID)")
+    root = Path(out_dir) / file_name(plugin_name)
+    written = []
+    for preset in export.presets:
+        path = root / preset.relative.parent / f"{preset.relative.name}.tfx"
+        data = build(manufacturer, product, export.aax_plugin_id,
+                     juce_controls(preset.aax_parameters), preset.state)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         written.append(path)
@@ -296,6 +327,7 @@ def write_juce_presets(export_dir: Union[str, Path], manufacturer: str, product:
 VST3_PRESET_VERSION = 1
 VST3_COMPONENT_STATE = "Comp"
 VST3_CONTROLLER_STATE = "Cont"
+VST3_META_INFO = "Info"
 JUCE_PRIVATE_DATA = b"JUCEPrivateData"
 
 
@@ -372,16 +404,31 @@ class VstPreset:
         return cls(data[8:40].decode("ascii"), chunks)
 
 
+def vst3_meta_info(plugin_name: str, plugin_category: str = "") -> bytes:
+    """The 'Info' chunk hosts write into a .vstpreset (Steinberg's PresetFile::writeMetaInfo, with
+    the attributes the SDK's PresetAttributes name), which their preset browsers show: the plug-in's
+    name and its VST3 subcategories ("Fx|Reverb"), as its moduleinfo.json gives them."""
+    def attr(key: str, value: str) -> str:
+        escaped = (value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                        .replace('"', "&quot;").replace("'", "&apos;"))
+        return f'\t<Attr id="{key}" value="{escaped}" type="string" flags="writeProtected"/>\n'
+    return ('<?xml version="1.0" encoding="utf-8"?>\n<MetaInfo>\n'
+            + attr("MediaType", "VstPreset") + attr("PlugInName", plugin_name)
+            + attr("PlugInCategory", plugin_category) + "</MetaInfo>\n").encode("utf-8")
+
+
 def juce_vstpreset(state: bytes, manufacturer: Union[str, bytes, int], product: Union[str, bytes, int],
-                   plugin_has_bypass_parameter: bool = False, class_id: Optional[str] = None) -> bytes:
+                   plugin_has_bypass_parameter: bool = False, class_id: Optional[str] = None,
+                   meta_info: Optional[bytes] = None) -> bytes:
     """A .vstpreset for a JUCE plug-in from its getStateInformation(), as the VST3 SDK saves one
     from it: the component state, then an empty controller state (JUCE's edit controller saves
-    nothing). manufacturer and product are PLUGIN_MANUFACTURER_CODE and PLUGIN_CODE; class_id
-    overrides the ID they give."""
-    return VstPreset(class_id or juce_vst3_class_id(manufacturer, product), [
-        (VST3_COMPONENT_STATE, juce_vst3_state(state, plugin_has_bypass_parameter)),
-        (VST3_CONTROLLER_STATE, b""),
-    ]).to_bytes()
+    nothing), then meta_info (see vst3_meta_info) if given. manufacturer and product are
+    PLUGIN_MANUFACTURER_CODE and PLUGIN_CODE; class_id overrides the ID they give."""
+    chunks = [(VST3_COMPONENT_STATE, juce_vst3_state(state, plugin_has_bypass_parameter)),
+              (VST3_CONTROLLER_STATE, b"")]
+    if meta_info is not None:
+        chunks.append((VST3_META_INFO, meta_info))
+    return VstPreset(class_id or juce_vst3_class_id(manufacturer, product), chunks).to_bytes()
 
 
 # ------------------------------------------------------------------------------------------------
