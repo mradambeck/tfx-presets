@@ -266,7 +266,7 @@ written as is. `pluginChunkBase64` can stand in for `pluginChunkFile`, and `plug
 python3 -m unittest discover -s tests
 ```
 
-GitHub Actions runs them on every push and pull request, on the oldest and newest Python supported.
+GitHub Actions runs them on every push to main and every pull request: with macOS's own `python3` (3.9, the oldest supported) and with the newest Python.
 
 ## Status
 
